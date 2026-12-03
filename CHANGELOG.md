@@ -1,5 +1,25 @@
 # Changelog 
 
+## Version: v1.2.0 (03.12.2026)
+Radiology fork of Chat AI v1.0.1 (`modules.radiology`); from here on versioned on its own. Reports
+shared through the feedback button carry this version, so feedback can be matched to the pipeline
+that wrote the report; reports shared before this release carry v1.0.1 and were written by the
+sentence-routing pipeline.
+Highlights:
+- Follow-up reports are now written in one model call from the previous report and the dictation
+  (whole-report prompt v10, `radiologyApproach: "whole"`, the default); the sentence-routing
+  pipeline stays available as `radiologyApproach: "routing"`
+- The model sets the exam date and the comparison date ("zuletzt vom ...") itself, from the dictation
+  or the previous report's title
+- An overall statement such as "Im Verlauf keine wesentliche Befundänderung" goes into the
+  assessment, not the findings; dictated technique values (e.g. DLP) update the Technik section
+- Without a typed assessment, the model updates the previous one in the same call
+- DeepSeek V4.1 Flash 1017 capability file, so its thinking setting is sent (thinking off by default)
+- Earlier radiology features, unversioned until now: report editor with change highlighting,
+  file input (PDF, DOCX, TXT), optional assessment, radiologist instructions, dictation mic,
+  report feedback with consent, PDF export, model whitelist/blacklist, organisation access rules,
+  user guide (anleitung.pdf)
+
 ## Version: v1.0.1 (24.09.2026)
 Highlights:
 - Support reasoning effort for external models

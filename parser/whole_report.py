@@ -242,7 +242,8 @@ def unfence(text: str) -> str:
 
 def write_report(client: ChatAI, model: str, previous_report: str, dictation: str, assessment: str,
                  instructions: str, max_tokens: int) -> WrittenReport:
-    """The one model call: the complete current report. `previous_report` must already be rebase()d."""
+    """The one model call: the complete current report. `previous_report` must already have its
+    markdown and image references stripped, as for prompts()."""
     system, user = prompts(previous_report, dictation, assessment, instructions)
     completion = client.complete(
         model=model,
