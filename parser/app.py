@@ -2,6 +2,7 @@
 
     POST /report  {previous_report, dictation, assessment?, instructions?, model, reasoning?}
                -> {report, edit_log, sections, usage, assessment_generated}
+                  (edit_log and sections are empty lists with radiologyApproach "whole")
     POST /feedback         a report the radiologist shares for evaluation (see Feedback)
     DELETE /feedback/{id}  withdraws it
 
@@ -10,13 +11,21 @@ completion ({reasoning_effort?, chat_template_kwargs?}), so the thinking toggle 
 Without it the model uses its own default, which is thinking on for most reasoning models.
 
 The back service forwards the radiologist's inputs here (route /radiology/report,
-radiologyServiceUrl in back.json). run_case parses the previous report into sections, asks
-the model only where each dictated sentence belongs, applies those edits in code and pastes
-the assessment in verbatim. Without a dictated assessment, a second call, made at the same
-time, has the model update the previous report's assessment (write_assessment).
-`instructions`, typed by the radiologist, go into both calls and take precedence over their
-wording rules; a dictated assessment is still pasted in verbatim. Without instructions the
-prompts are exactly as evaluated.
+radiologyServiceUrl in back.json). radiologyApproach in back.json picks one of two approaches:
+
+"whole" (the default): one model call writes the complete report, the assessment included
+(whole_report.py). A typed assessment is pasted in verbatim by the model; without one the
+model updates the previous assessment in the same call. The model also sets the exam and
+comparison dates, so the previous report loses only its markdown and image references first
+(not the whole rebase()). edit_log and sections are empty.
+
+"routing": run_case parses the rebase()d previous report into sections, asks the model only where each
+dictated sentence belongs, applies those edits in code and pastes the assessment in verbatim.
+Without a dictated assessment, a second call, made at the same time, has the model update the
+previous report's assessment (write_assessment).
+
+`instructions`, typed by the radiologist, go into every call and take precedence over the
+prompts' wording rules. Without instructions the prompts are exactly as evaluated.
 
 report_parser.py, router.py and chat_ai.py started as copies from the research repo
 umg-radiology-report-formatter, but this directory is the main code now: change them here.
@@ -40,17 +49,19 @@ import re
 import sqlite3
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Iterator, Literal
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 import feedback_store
 from chat_ai import ChatAI, ChatAIError, Completion
-from rebase import looks_unparsed, rebase
+from rebase import looks_unparsed, rebase, strip_image_references, strip_markdown
 from report_parser import parse
 from router import INSTRUCTIONS_RULE, INSTRUCTIONS_TEMPLATE, run_case, targets
+from whole_report import write_report
 
 # The slowest models in the evaluation took ~10 min per case. A second attempt covers the
 # transient 429/5xx of the shared cluster without letting one request run for an hour.
@@ -73,6 +84,12 @@ if not API_KEY:
 # SQLite file for shared reports; a relative path is taken from the working directory, which
 # is this directory both natively and in the container (bind-mounted), so data/... lands here
 FEEDBACK_PATH = config.get("radiologyFeedbackPath") or ""
+# How /report writes the report (see the top of this file): "whole" or "routing"
+APPROACHES = ("whole", "routing")
+APPROACH = config.get("radiologyApproach") or "whole"
+if APPROACH not in APPROACHES:
+    log.warning("Unknown radiologyApproach %r in %s: using \"whole\".", APPROACH, CONFIG_LOCATION)
+    APPROACH = "whole"
 
 app = FastAPI(title="Chat AI report pipeline")
 
@@ -209,9 +226,55 @@ def add_usage(first: dict, second: dict) -> dict:
     return {key: (first.get(key) or 0) + (second.get(key) or 0) for key in keys}
 
 
+@contextmanager
+def model_call_errors(model: str) -> Iterator[None]:
+    """Turns a failed model call into the HTTP error the front end shows, without report text."""
+    try:
+        yield
+    except ChatAIError as error:
+        # Returned to the caller but not logged: upstream error text could quote the request.
+        log.warning("Chat AI call failed for model %s", model)
+        raise HTTPException(502, str(error)) from None
+    except Exception as error:
+        # Log where it failed, not the message: it may quote report text.
+        frame = traceback.extract_tb(error.__traceback__)[-1]
+        log.error("Pipeline error %s at %s:%d", type(error).__name__, frame.filename, frame.lineno)
+        raise HTTPException(500, f"The report pipeline failed ({type(error).__name__}).") from None
+
+
+def client_for(reasoning: dict) -> ChatAI:
+    return ChatAI(
+        api_key=API_KEY, base_url=API_ENDPOINT, timeout=TIMEOUT_S, max_retries=MAX_RETRIES,
+        extra_body=reasoning,
+    )
+
+
+def whole_report(request: ReportRequest, previous: str) -> dict:
+    """radiologyApproach "whole": one call writes the complete report, the assessment included.
+
+    The routing guards (targets, looks_unparsed) are not needed: they protect the sentence
+    numbering, which this approach does not use.
+    """
+    with model_call_errors(request.model):
+        reasoning = request.reasoning.model_dump(exclude_none=True) if request.reasoning else {}
+        written = write_report(client_for(reasoning), request.model, previous, request.dictation,
+                               request.assessment, request.instructions, MAX_TOKENS)
+    if written.truncated or not written.report.strip():
+        cut_off = " The answer was cut off." if written.truncated else ""
+        raise HTTPException(502, f"The model did not write a report.{cut_off} Try again or use another model.")
+    # The same shape as the routing answer, so the front end needs no switch
+    return {
+        "report": written.report,
+        "edit_log": [],
+        "sections": [],
+        "usage": written.usage,
+        "assessment_generated": not request.assessment.strip(),
+    }
+
+
 @app.post("/report")
 def report(request: ReportRequest) -> dict:
-    # Plain def, not async: run_case blocks, so FastAPI runs it in a worker thread.
+    # Plain def, not async: the model calls block, so FastAPI runs this in a worker thread.
     texts = ("previous_report", "dictation", "model")
     missing = [name for name in texts if not getattr(request, name).strip()]
     if missing:
@@ -219,9 +282,16 @@ def report(request: ReportRequest) -> dict:
     if not API_KEY:
         raise HTTPException(503, "The report pipeline has no API key (apiKey in back.json).")
 
-    # Everything downstream works on the re-based report: the statements that described the
-    # previous examination itself are corrected here, before its sentences are numbered.
+    if APPROACH == "whole":
+        # The model sets the exam and comparison dates itself (prompt v10), so code only takes out
+        # the markdown and the old image references; without that step the model kept them.
+        return whole_report(request, strip_image_references(strip_markdown(request.previous_report)))
+
+    # Routing works on the re-based report: the statements that described the previous
+    # examination itself, its comparison date included, are corrected before its sentences
+    # are numbered.
     previous = rebase(request.previous_report)
+
     sections = parse(previous)
     if not targets(sections):
         raise HTTPException(422, "The previous report has no findings to update, only an assessment.")
@@ -239,23 +309,17 @@ def report(request: ReportRequest) -> dict:
         "delta_assessment": ASSESSMENT_SLOT if generate else request.assessment,
         "instructions": request.instructions,
     }
-    try:
+    with model_call_errors(request.model):
         reasoning = request.reasoning.model_dump(exclude_none=True) if request.reasoning else {}
 
-        def client() -> ChatAI:
-            # One per call: the two calls run in parallel threads
-            return ChatAI(
-                api_key=API_KEY, base_url=API_ENDPOINT, timeout=TIMEOUT_S, max_retries=MAX_RETRIES,
-                extra_body=reasoning,
-            )
-
         # The assessment needs only the inputs, not the routed findings, so both calls run at
-        # the same time and the report takes as long as the slower one
+        # the same time and the report takes as long as the slower one. One client per call:
+        # they run in parallel threads.
         pool = ThreadPoolExecutor(max_workers=2)
         try:
-            routed = pool.submit(run_case, client(), request.model, row, MAX_TOKENS)
+            routed = pool.submit(run_case, client_for(reasoning), request.model, row, MAX_TOKENS)
             written = (
-                pool.submit(write_assessment, client(), request.model, previous,
+                pool.submit(write_assessment, client_for(reasoning), request.model, previous,
                             request.dictation, request.instructions)
                 if generate else None
             )
@@ -264,15 +328,6 @@ def report(request: ReportRequest) -> dict:
         finally:
             # When one call fails the error goes back at once; the other one ends unread
             pool.shutdown(wait=False, cancel_futures=True)
-    except ChatAIError as error:
-        # Returned to the caller but not logged: upstream error text could quote the request.
-        log.warning("Chat AI call failed for model %s", request.model)
-        raise HTTPException(502, str(error)) from None
-    except Exception as error:
-        # Log where it failed, not the message: it may quote report text.
-        frame = traceback.extract_tb(error.__traceback__)[-1]
-        log.error("Pipeline error %s at %s:%d", type(error).__name__, frame.filename, frame.lineno)
-        raise HTTPException(500, f"The report pipeline failed ({type(error).__name__}).") from None
 
     if "error" in result:
         cut_off = " The answer was cut off." if result.get("finish_reason") == "length" else ""

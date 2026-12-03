@@ -22,10 +22,34 @@ Three services, no monorepo tooling — each has its own dependency file and is 
   hold the API key server-side and to prevent CORS errors in the user's browser.
 - **`parser/`** — Python FastAPI service (`app.py`) for the radiology module's report pipeline,
   called only by `back`. `report_parser.py` splits a report into sections, `router.py` routes the
-  dictation into them, `chat_ai.py` calls the model. They started as copies from the research repo
+  dictation into them, `whole_report.py` holds the whole-report prompt, `chat_ai.py` calls the
+  model. They started as copies from the research repo
   `umg-radiology-report-formatter`, but **this directory is the main code**: change them here.
   The `main()` command-line tools and `DATASET` paths in `report_parser.py` and `router.py` are
   leftovers from that repo.
+  `/report` writes the report in one of two ways, chosen by `radiologyApproach` in `back.json`
+  (read once at startup into `app.APPROACH`):
+  **`whole`** — the default, also when the key is missing or unknown — makes one model call
+  (`whole_report.write_report()`) that writes the complete report, Beurteilung included, from the
+  previous report and the dictation. The prompt has the model paste a typed assessment
+  verbatim and otherwise update the previous one in the same call; there is no second call.
+  **The model sets every date; no code touches one.** It replaces the exam date in the title or
+  `Vom …` line when the dictation names the current exam (`Aktuelle Bildgebung vom …`), puts the
+  previous exam's date into the comparison sentence (`zuletzt vom …`) — the dictated
+  `Vorbefund vom …`, else the previous report's title date — and recomputes the assessment's time
+  interval or leaves it out. So the previous report goes through `rebase.strip_markdown()` and
+  `strip_image_references()` only, not the whole `rebase()`: without those two steps the model kept
+  the old markdown and image references, while `rebase_comparison_date()` missed reports without a
+  title date or with `zuletzt` but no `vom`, and the model gets those right. The month counting is
+  unstable between runs (7 vs 19 months for the same input). A code fence
+  around the whole answer is stripped; an answer that was cut off or is empty is a 502. The
+  `targets()` and `looks_unparsed()` guards are skipped on this path, since they protect only
+  routing's sentence numbering.
+  **The prompt text in `whole_report.py` is prompt v10 as tested** (deepseek-v4.1-flash-1017,
+  thinking off, temperature 0) — **change it only with a re-test.** `test_whole_report.py` pins it
+  by checksum, so a wording change fails there. Small rewordings flip single cases: adding the date
+  rules alone made the model drop a dictated finding that needed a new section (`Axilla`).
+  **`routing`** is the sentence-routing pipeline described in the rest of this bullet.
   `router.targets()` must never offer the Beurteilung to the model: `apply()` overwrites it with
   the assessment at the end, so anything routed there would silently vanish. Nor the
   `(Fußzeile)` section that `parse()` starts at a greeting or signature: without it the
@@ -33,8 +57,9 @@ Three services, no monorepo tooling — each has its own dependency file and is 
   dictates. It *does* offer the other main parts, `Technik` above all: radiologists dictate the
   technique too, and while the findings were the only addresses the `strict` enum in `schema()`
   allowed, such a sentence had nowhere legal to go and the model silently dropped it.
-  `rebase.py` runs on the previous report **before** `parse()` — never inside it, which must stay
-  lossless — and deterministically fixes the sentences that describe the *previous examination*
+  `rebase.py` runs on the previous report first: in routing the whole `rebase()`, **before**
+  `parse()` — never inside it, which must stay lossless; on the `whole` path only its markdown and
+  image-reference steps. It deterministically fixes the sentences that describe the *previous examination*
   rather than the patient. The router cannot: the dictation does not contradict them, so by its
   own rules it leaves them alone, and two of the three are in parts it never sees.
   Series/image references (`(Serie 2/Bild 59)`) point into the previous exam's image stack; across
@@ -49,12 +74,12 @@ Three services, no monorepo tooling — each has its own dependency file and is 
   `SENTENCE_END`; strip only paired `**…**`, never a single `*`, which is content in
   `Gesamt-DLP von 885 mGy*cm`. The eval corpus is pseudonymised and has no comparison dates, so it
   cannot test that part — only live feedback can.
-  `rebase.looks_unparsed()` guards `/report`: a *single* section holding several paragraphs means
+  `rebase.looks_unparsed()` guards `/report` on the routing path: a *single* section holding several paragraphs means
   the headings were not recognised, so sentence numbering runs across section boundaries and one
   named sentence can delete whole findings sections. This happened — a report pasted as markdown
   lost its entire `Skelett` section and the radiologist signed it off unnoticed. A short
   headingless report is one section on purpose and stays allowed.
-  The model never retypes the report: its sentences are numbered (`S1`, `S2`, … across all
+  In routing the model never retypes the report: its sentences are numbered (`S1`, `S2`, … across all
   sections, `sentence_spans()`), the model names the ones the dictation makes untrue under a
   schema enum, and `apply()` takes those whole sentences out, all edits of a section in one pass.
   Quoting the sentences instead let a weaker model quote a whole section and so delete findings
@@ -65,8 +90,11 @@ Three services, no monorepo tooling — each has its own dependency file and is 
   prompts are byte-identical to the evaluated ones, which `test_pipeline.py` checks — keep it so.
   If instructions seem ignored, try another model: in a test qwen3-30b largely ignored a request
   to write the dictation out, deepseek-v4-flash followed it. A dictated assessment is still
-  pasted in verbatim.
-  `edit_log` is stored with the message but never shown in the UI. Tests: `python test_pipeline.py`.
+  pasted in verbatim. On the `whole` path, `whole_report.prompts()` adds its own
+  `INSTRUCTIONS_RULE` and instructions block; none of its test cases had instructions, so that
+  part is untested.
+  `edit_log` is stored with the message but never shown in the UI; on the `whole` path it is `[]`.
+  Tests: `python test_pipeline.py` (routing), `python test_whole_report.py` (whole).
   `feedback_store.py` is the only place report text is written to disk: reports a radiologist
   shares for evaluation, in the SQLite file at `radiologyFeedbackPath` (see §4.8). Live files
   exist, so a new column goes into `SCHEMA` **and** `ADDED_COLUMNS`, which adds it to an old file
@@ -91,7 +119,8 @@ front/guide/      make-guide.mjs — builds the German user guide front/public/a
 back/service.mjs  POST /documents, GET /models, GET /user, POST /audio/speech,
                   POST /audio/transcriptions, POST /chat/completions, POST /radiology/report,
                   POST /radiology/feedback, DELETE /radiology/feedback/:id
-parser/rebase.py  deterministic fixes to the previous report, before parse() (see §1)
+parser/rebase.py  deterministic fixes to the previous report, before either approach (see §1)
+parser/whole_report.py  the tested whole-report prompt (v10) and its one model call (see §1)
 parser/app.py     POST /report (radiology report pipeline, 127.0.0.1:8082),
                   POST /feedback, DELETE /feedback/{id} (shared reports, feedback_store.py)
 secrets/          front.json + back.json (gitignored; *.sample committed)
@@ -158,9 +187,10 @@ lint in your verification loop until that is fixed, and don't report it as passi
 **There is no test suite for `front`/`back` and no CI.** `front` has no test script, `back`'s
 `npm test` is `exit 1`, and `.github/` contains only issue templates. So the loop is: build +
 exercise the change in a browser. A passing build is not evidence that behaviour works.
-`parser/` has model-free checks: `cd parser && python test_pipeline.py && python test_feedback.py`
-(plain asserts, no pytest). `httpx` is not installed, so FastAPI's `TestClient` can't be used;
-`test_feedback.py` calls the route functions directly.
+`parser/` has model-free checks: `cd parser && python test_pipeline.py && python test_feedback.py
+&& python test_whole_report.py` (plain asserts, no pytest). `httpx` is not installed, so FastAPI's
+`TestClient` can't be used; the tests call the route functions directly, and
+`test_whole_report.py` swaps `app.ChatAI` for a fake client so no request leaves the machine.
 
 The user guide `front/public/anleitung.pdf` (linked from the footer and the welcome dialog through
 `config/guide.js`) is generated: with front, back and parser running, `cd front && node
@@ -221,10 +251,12 @@ the prompt box or a report editor, registered through `hooks/useDictationTarget.
 cursor, and outlines that box while it records. Sending is blocked meanwhile, and the button is
 keyed by conversation, so switching chats drops a running recording instead of letting it land
 in another patient's chat. The input and feedback dialogs cover the page and keep their own mic. The assessment input is optional
-(`REPORT_KINDS.assessment.optional`): without it `parser/app.py` runs a second model call in
-parallel with the routing that updates the previous report's assessment (`write_assessment`),
-pastes it in place of `ASSESSMENT_SLOT`, and returns `assessment_generated`, kept in
-`meta.radiology` for the editor's check notice. The answer is shown in
+(`REPORT_KINDS.assessment.optional`): without it, on the default `whole` path (§1) the one
+model call updates the previous report's assessment itself; with `radiologyApproach: "routing"`
+`parser/app.py` runs a second model call in parallel with the routing that does it
+(`write_assessment`) and pastes it in place of `ASSESSMENT_SLOT`. Either way it returns
+`assessment_generated`, kept in `meta.radiology` for the editor's check notice. The front end
+is the same for both approaches. The answer is shown in
 `MessageAssistant/ReportEditor.jsx`, edited in place in its `content[0].text`, with changes against
 the baseline input highlighted by `utils/reportDiff.js`; `meta.radiology.generated` keeps the model's
 version for "restore", and `model` / `reasoning` record what produced it, because the
@@ -327,7 +359,12 @@ Verified in `back/service.mjs`:
   blindly.** A middleware before every route returns 403 when a rule fails. This is only safe
   when the back end is reachable solely through the SSO proxy (`deploy/README.md`).
 - **`/radiology/report` forwards to the `parser` service** at `radiologyServiceUrl` from
-  `back.json`. It copies the request fields one by one, so a new field must be added there too. It returns 503 while that key is unset, and answers in one piece after up to many
+  `back.json`. It copies the request fields one by one, so a new field must be added there too.
+  Which pipeline answers is `radiologyApproach` in `back.json` (`whole`, the default, or
+  `routing`; §1). Only `parser` reads it, at startup, so after changing it restart `parser`, not
+  `back`. Both answer `{report, edit_log, sections, usage, assessment_generated}`; with `whole`,
+  `edit_log` and `sections` are `[]`. The front end reads `report`, `usage`, `edit_log` and
+  `assessment_generated`, never `sections`. It returns 503 while that key is unset, and answers in one piece after up to many
   minutes — nothing is streamed — so a proxy in front of `back` needs a long timeout for it.
   `parser` uses `apiKey` from `back.json` and refuses requests when it is empty: the per-user
   `inference-id` fallback does not reach it. The thinking setting travels as `reasoning`, built by
@@ -335,6 +372,10 @@ Verified in `back/service.mjs`:
   default (thinking on for Qwen), which made reports 30–50× slower. With `modules.radiology`
   every model starts with thinking off (`defaultReasoningEffort` in that file, also used by the
   settings panel); the `reasoning_effort` in `config/models/*.json` applies only without the module.
+  This needs the model's `config/models/<id>.json`: for a model without one `getReasoningParams`
+  returns `{}`, so no thinking setting is sent and the model thinks by its own default
+  (deepseek-v4.1-flash-1017 did: ~4900 instead of ~170 completion tokens per report). Check
+  `reasoning` in the `/radiology/report` request body after adding a model.
 - **`/radiology/feedback` stores patient data, so it has two switches.** `back` forwards it to
   `parser`, which returns 503 while `radiologyFeedbackPath` in `back.json` is empty. The button is
   shown only with `modules.radiologyFeedback` in `front.json`. A relative path resolves against
@@ -378,7 +419,8 @@ Verified in `back/service.mjs`:
 ## 7. Before you finish
 
 - [ ] `npm run build` clean in `front/` (there is no working lint — see §3)
-- [ ] touched `parser/` → `python test_pipeline.py` and `python test_feedback.py` pass there
+- [ ] touched `parser/` → `python test_pipeline.py`, `python test_feedback.py` and
+      `python test_whole_report.py` pass there
 - [ ] new strings added to both `en.js` and `de.js`
 - [ ] Dexie schema change → version bump + `.upgrade()` backfill, existing version blocks untouched
 - [ ] new persisted Redux key → `whitelist` + `getDefaultState()` (+ a migration if the shape changed)
